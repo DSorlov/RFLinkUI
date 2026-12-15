@@ -14,6 +14,11 @@ DEFAULT_BAUDRATE: Final = 57600
 DEFAULT_RECONNECT_INTERVAL: Final = 5
 MAX_RECONNECT_INTERVAL: Final = 300
 KEEPALIVE_INTERVAL: Final = 60
+
+#: Seconds to wait for the gateway to acknowledge a sent command.
+ACK_TIMEOUT: Final = 2.0
+#: Minimum pause in seconds between two transmitted packets.
+SEND_INTERVAL: Final = 0.1
 DISCOVERY_BUFFER_SIZE: Final = 100
 
 MANUAL_PORT: Final = "manual"
