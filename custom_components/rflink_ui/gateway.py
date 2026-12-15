@@ -103,14 +103,15 @@ class RFLinkGateway:
     @property
     def signal_repetitions(self) -> int:
         """Return how many times each outgoing command is repeated."""
-        return self.entry.options.get(
-            CONF_SIGNAL_REPETITIONS, DEFAULT_SIGNAL_REPETITIONS
+        # NumberSelector stores floats (e.g. 2.0); range() needs an int.
+        return int(
+            self.entry.options.get(CONF_SIGNAL_REPETITIONS, DEFAULT_SIGNAL_REPETITIONS)
         )
 
     @property
     def keepalive_interval(self) -> int:
         """Return the keep-alive ping interval in seconds."""
-        return self.entry.options.get(CONF_KEEPALIVE, KEEPALIVE_INTERVAL)
+        return int(self.entry.options.get(CONF_KEEPALIVE, KEEPALIVE_INTERVAL))
 
     @callback
     def async_configured_device_ids(self) -> set[str]:
