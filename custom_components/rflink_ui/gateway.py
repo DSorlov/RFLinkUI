@@ -89,6 +89,7 @@ class RFLinkGateway:
         self._pending_subentries: dict[str, ConfigSubentry] = {}
         self._send_lock = asyncio.Lock()
         self._ack_future: asyncio.Future[str] | None = None
+        self._repeat_tasks: dict[str, asyncio.Task[None]] = {}
         self.known_subentries: dict[str, dict[str, Any]] = {
             subentry_id: dict(subentry.data)
             for subentry_id, subentry in entry.subentries.items()
@@ -282,39 +283,71 @@ class RFLinkGateway:
     async def async_send_raw(
         self, packet: str, *, repetitions: int | None = None
     ) -> None:
-        """Write a raw packet to the gateway."""
+        """Write a raw packet to the gateway.
+
+        The first transmission is awaited. Further repetitions are queued in
+        the background, behind any other commands already waiting, so that a
+        group of devices all get their first command before any repetition.
+        """
         if not self._writer or not self.is_connected:
             raise ConnectionError(f"RFLink gateway on {self.port} is disconnected")
 
         payload = packet if packet.endswith("\n") else f"{packet}\n"
         count = self.signal_repetitions if repetitions is None else repetitions
+
+        # A new command for the same device makes pending repetitions obsolete.
+        key = _repeat_key(payload)
+        if (task := self._repeat_tasks.pop(key, None)) is not None:
+            task.cancel()
+
+        await self._async_send_once(payload)
+
+        if count > 1:
+            self._repeat_tasks[key] = self.entry.async_create_background_task(
+                self.hass,
+                self._async_send_repetitions(key, payload, count - 1),
+                f"{self.port} repeat {payload.strip()}",
+            )
+
+    async def _async_send_repetitions(
+        self, key: str, payload: str, count: int
+    ) -> None:
+        """Send the remaining repetitions of a packet."""
+        try:
+            for _ in range(count):
+                await self._async_send_once(payload)
+        except ConnectionError as err:
+            _LOGGER.debug("Dropping repetitions of %s: %s", payload.strip(), err)
+        finally:
+            if self._repeat_tasks.get(key) is asyncio.current_task():
+                del self._repeat_tasks[key]
+
+    async def _async_send_once(self, payload: str) -> None:
+        """Write one packet and wait for the gateway to acknowledge it."""
         async with self._send_lock:
-            for _ in range(max(1, count)):
-                if not self._writer or not self.is_connected:
-                    raise ConnectionError(
-                        f"RFLink gateway on {self.port} is disconnected"
-                    )
-                _LOGGER.debug("Sending RFLink packet: %s", payload.strip())
-                self._ack_future = self.hass.loop.create_future()
-                try:
-                    self._writer.write(payload.encode("utf-8"))
-                    await self._writer.drain()
-                    # Wait until RFLink has processed (and transmitted) the
-                    # packet before writing the next one, so its small serial
-                    # receive buffer does not overflow.
-                    async with asyncio.timeout(ACK_TIMEOUT):
-                        reply = await self._ack_future
-                    if "CMD UNKNOWN" in reply:
-                        _LOGGER.warning(
-                            "RFLink did not understand %s", payload.strip()
-                        )
-                except TimeoutError:
-                    _LOGGER.warning(
-                        "No acknowledgement from RFLink for %s", payload.strip()
-                    )
-                finally:
-                    self._ack_future = None
-                await asyncio.sleep(SEND_INTERVAL)
+            if not self._writer or not self.is_connected:
+                raise ConnectionError(
+                    f"RFLink gateway on {self.port} is disconnected"
+                )
+            _LOGGER.debug("Sending RFLink packet: %s", payload.strip())
+            self._ack_future = self.hass.loop.create_future()
+            try:
+                self._writer.write(payload.encode("utf-8"))
+                await self._writer.drain()
+                # Wait until RFLink has processed (and transmitted) the
+                # packet before writing the next one, so its small serial
+                # receive buffer does not overflow.
+                async with asyncio.timeout(ACK_TIMEOUT):
+                    reply = await self._ack_future
+                if "CMD UNKNOWN" in reply:
+                    _LOGGER.warning("RFLink did not understand %s", payload.strip())
+            except TimeoutError:
+                _LOGGER.warning(
+                    "No acknowledgement from RFLink for %s", payload.strip()
+                )
+            finally:
+                self._ack_future = None
+            await asyncio.sleep(SEND_INTERVAL)
 
     async def async_send_command(
         self, protocol: str, device_id: str, switch: str, command: str
@@ -412,6 +445,11 @@ class RFLinkGateway:
     def async_clear_discovered(self) -> None:
         """Forget every buffered discovery."""
         self.seen.clear()
+
+
+def _repeat_key(payload: str) -> str:
+    """Return the packet without its command, identifying the target device."""
+    return payload.strip().rstrip(";").rsplit(";", 1)[0]
 
 
 def _is_ack(line: str) -> bool:
