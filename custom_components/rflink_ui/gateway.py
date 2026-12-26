@@ -89,7 +89,7 @@ class RFLinkGateway:
         self._pending_subentries: dict[str, ConfigSubentry] = {}
         self._send_lock = asyncio.Lock()
         self._ack_future: asyncio.Future[str] | None = None
-        self._repeat_tasks: dict[str, asyncio.Task[None]] = {}
+        self._repeat_tasks: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self.known_subentries: dict[str, dict[str, Any]] = {
             subentry_id: dict(subentry.data)
             for subentry_id, subentry in entry.subentries.items()
@@ -295,19 +295,25 @@ class RFLinkGateway:
         payload = packet if packet.endswith("\n") else f"{packet}\n"
         count = self.signal_repetitions if repetitions is None else repetitions
 
-        # A new command for the same device makes pending repetitions obsolete.
-        key = _repeat_key(payload)
-        if (task := self._repeat_tasks.pop(key, None)) is not None:
-            task.cancel()
+        # A conflicting command for the same device (on -> off, up -> stop)
+        # makes its pending repetitions obsolete. A dim level followed by ON
+        # does not conflict, so the level keeps its repetitions.
+        key, command = _repeat_key(payload)
+        if (pending := self._repeat_tasks.get(key)) is not None and not (
+            _is_on_command(pending[0]) and _is_on_command(command)
+        ):
+            del self._repeat_tasks[key]
+            pending[1].cancel()
 
         await self._async_send_once(payload)
 
         if count > 1:
-            self._repeat_tasks[key] = self.entry.async_create_background_task(
+            task = self.entry.async_create_background_task(
                 self.hass,
                 self._async_send_repetitions(key, payload, count - 1),
                 f"{self.port} repeat {payload.strip()}",
             )
+            self._repeat_tasks[key] = (command, task)
 
     async def _async_send_repetitions(
         self, key: str, payload: str, count: int
@@ -319,7 +325,8 @@ class RFLinkGateway:
         except ConnectionError as err:
             _LOGGER.debug("Dropping repetitions of %s: %s", payload.strip(), err)
         finally:
-            if self._repeat_tasks.get(key) is asyncio.current_task():
+            pending = self._repeat_tasks.get(key)
+            if pending is not None and pending[1] is asyncio.current_task():
                 del self._repeat_tasks[key]
 
     async def _async_send_once(self, payload: str) -> None:
@@ -447,9 +454,17 @@ class RFLinkGateway:
         self.seen.clear()
 
 
-def _repeat_key(payload: str) -> str:
-    """Return the packet without its command, identifying the target device."""
-    return payload.strip().rstrip(";").rsplit(";", 1)[0]
+def _repeat_key(payload: str) -> tuple[str, str]:
+    """Split a packet into its target device and its command."""
+    device, _, command = payload.strip().rstrip(";").rpartition(";")
+    return device, command.upper()
+
+
+def _is_on_command(command: str) -> bool:
+    """Return whether a command switches on (ON, ALLON or a dim level > 0)."""
+    if command.isdigit():
+        return int(command) > 0
+    return command in ("ON", "ALLON")
 
 
 def _is_ack(line: str) -> bool:
