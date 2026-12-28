@@ -10,7 +10,11 @@ from homeassistant.const import STATE_ON
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.helpers.restore_state import (
+    ExtraStoredData,
+    RestoredExtraData,
+    RestoreEntity,
+)
 
 from .const import (
     COMMANDS_OFF,
@@ -19,7 +23,6 @@ from .const import (
     DOMAIN,
     LIGHT_TYPE_DIMMABLE,
     LIGHT_TYPE_HYBRID,
-    LIGHT_TYPE_SWITCHABLE,
     LIGHT_TYPE_TOGGLE,
     SUBENTRY_TYPE_LIGHT,
 )
@@ -87,6 +90,20 @@ class RFLinkLight(RFLinkEntity, LightEntity, RestoreEntity):
             brightness := state.attributes.get(ATTR_BRIGHTNESS)
         ):
             self._attr_brightness = int(brightness)
+        # A light that is off has no brightness attribute, so also keep the
+        # last brightness in the extra restore data.
+        if self._light_type in _DIMMABLE_TYPES and (
+            extra := await self.async_get_last_extra_data()
+        ):
+            if (brightness := extra.as_dict().get(ATTR_BRIGHTNESS)) is not None:
+                self._attr_brightness = int(brightness)
+
+    @property
+    def extra_restore_state_data(self) -> ExtraStoredData | None:
+        """Remember the brightness, also while the light is off."""
+        if self._light_type not in _DIMMABLE_TYPES:
+            return None
+        return RestoredExtraData({ATTR_BRIGHTNESS: self._attr_brightness})
 
     @callback
     def async_handle_packet(self, packet: RFLinkPacket) -> None:
@@ -133,15 +150,17 @@ class RFLinkLight(RFLinkEntity, LightEntity, RestoreEntity):
             return
 
         brightness = kwargs.get(ATTR_BRIGHTNESS)
-        if brightness is not None and self._light_type in _DIMMABLE_TYPES:
-            level = _brightness_to_level(brightness)
+        if self._light_type in _DIMMABLE_TYPES:
+            # Like the core rflink integration, always send a dim level: it
+            # restores the last brightness, and unlike ON, a repeated level is
+            # harmless on dimmers that start dimming on a second ON.
+            level = _brightness_to_level(
+                brightness if brightness is not None else self._attr_brightness or 255
+            )
             self._attr_brightness = _level_to_brightness(level)
             await self._async_send(str(level))
 
-        if brightness is None or self._light_type in (
-            LIGHT_TYPE_HYBRID,
-            LIGHT_TYPE_SWITCHABLE,
-        ):
+        if self._light_type != LIGHT_TYPE_DIMMABLE:
             await self._async_send("ON")
 
         self._attr_is_on = True
