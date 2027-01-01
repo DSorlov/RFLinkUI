@@ -32,6 +32,33 @@ async def test_dimmable_light_sends_level(hass: HomeAssistant, mock_serial) -> N
     assert hass.states.get(LIGHT_ID).state == STATE_ON
 
 
+async def test_dimmable_light_turn_on_sends_last_level(
+    hass: HomeAssistant, mock_serial
+) -> None:
+    """Turning a dimmable light on without brightness resends its last level."""
+    entry = make_entry(
+        [subentry(SUBENTRY_TYPE_LIGHT, "NewKaku_1a4a_4", "Hall", light_type="dimmable")]
+    )
+    await setup_entry(hass, entry)
+
+    await hass.services.async_call(
+        "light",
+        "turn_on",
+        {ATTR_ENTITY_ID: LIGHT_ID, ATTR_BRIGHTNESS: 128},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "light", "turn_off", {ATTR_ENTITY_ID: LIGHT_ID}, blocking=True
+    )
+    mock_serial["writer"].written.clear()
+
+    await hass.services.async_call(
+        "light", "turn_on", {ATTR_ENTITY_ID: LIGHT_ID}, blocking=True
+    )
+
+    assert mock_serial["writer"].lines == ["10;NewKaku;1a4a;4;8;"]
+
+
 async def test_hybrid_light_sends_level_and_on(
     hass: HomeAssistant, mock_serial
 ) -> None:
