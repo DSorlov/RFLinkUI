@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import fields, is_dataclass
+
 from homeassistant.config_entries import ConfigSubentry
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -18,6 +20,13 @@ from .const import (
 )
 from .gateway import RFLinkGateway
 from .protocol import RFLinkPacket, split_device_id
+
+# via_device_id exists since Home Assistant 2026.8; via_device is deprecated
+# since 2026.9 and removed in 2027.8. Keep via_device for older versions.
+if is_dataclass(DeviceInfo):
+    _HAS_VIA_DEVICE_ID = any(f.name == "via_device_id" for f in fields(DeviceInfo))
+else:
+    _HAS_VIA_DEVICE_ID = "via_device_id" in DeviceInfo.__optional_keys__
 
 
 class RFLinkEntity(Entity):
@@ -50,7 +59,11 @@ class RFLinkEntity(Entity):
             name=subentry.title,
             manufacturer="RFLink",
             model=self._protocol,
-            via_device=(DOMAIN, gateway.entry.entry_id),
+            **(
+                {"via_device_id": gateway.hub_device_id}
+                if _HAS_VIA_DEVICE_ID and gateway.hub_device_id
+                else {"via_device": (DOMAIN, gateway.entry.entry_id)}
+            ),
         )
 
     @property

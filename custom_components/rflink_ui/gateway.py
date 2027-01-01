@@ -86,6 +86,7 @@ class RFLinkGateway:
         self._platforms: dict[str, list[_PlatformRegistration]] = {}
         self._pending_subentries: dict[str, ConfigSubentry] = {}
         self._send_lock = asyncio.Lock()
+        self.hub_device_id: str | None = None
         self.known_subentries: dict[str, dict[str, Any]] = {
             subentry_id: dict(subentry.data)
             for subentry_id, subentry in entry.subentries.items()

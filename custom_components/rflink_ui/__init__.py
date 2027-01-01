@@ -59,6 +59,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: RFLinkConfigEntry) -> bo
     gateway = RFLinkGateway(hass, entry)
     entry.runtime_data = gateway
 
+    # Register the gateway device first, so device entities can link to it
+    # by its registry id (via_device_id).
+    gateway.hub_device_id = (
+        dr.async_get(hass)
+        .async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+            manufacturer="RFLink",
+        )
+        .id
+    )
+
     await hass.config_entries.async_forward_entry_setups(entry, _ALL_PLATFORMS)
 
     for subentry in entry.subentries.values():
