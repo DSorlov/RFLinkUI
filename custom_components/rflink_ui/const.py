@@ -18,7 +18,7 @@ KEEPALIVE_INTERVAL: Final = 60
 #: Seconds to wait for the gateway to acknowledge a sent command.
 ACK_TIMEOUT: Final = 2.0
 #: Minimum pause in seconds between two transmitted packets.
-SEND_INTERVAL: Final = 0.1
+SEND_INTERVAL: Final = 0.01
 DISCOVERY_BUFFER_SIZE: Final = 100
 
 MANUAL_PORT: Final = "manual"
