@@ -40,11 +40,16 @@ class MockStreamReader:
 class MockStreamWriter:
     """Stream writer that records what was written."""
 
-    def __init__(self) -> None:
+    def __init__(self, reader: MockStreamReader | None = None) -> None:
         self.written: list[bytes] = []
+        self._reader = reader
 
     def write(self, data: bytes) -> None:
         self.written.append(data)
+        # Acknowledge like a real RFLink gateway does.
+        if self._reader is not None:
+            reply = "PONG" if b"PING" in data else "OK"
+            self._reader.feed_line(f"20;00;{reply};")
 
     async def drain(self) -> None:
         return None
@@ -65,7 +70,7 @@ class MockStreamWriter:
 def mock_serial() -> Iterator[dict]:
     """Mock the serial layer used by the gateway and the config flow."""
     reader = MockStreamReader()
-    writer = MockStreamWriter()
+    writer = MockStreamWriter(reader)
 
     async def _open(url: str, baudrate: int, **kwargs):
         return reader, writer

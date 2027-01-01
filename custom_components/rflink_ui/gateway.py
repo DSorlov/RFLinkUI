@@ -18,6 +18,7 @@ from homeassistant.util import dt as dt_util, ulid as ulid_util
 import serial_asyncio_fast as serial_asyncio
 
 from .const import (
+    ACK_TIMEOUT,
     COMMANDS_GROUP,
     CONF_ALIASES,
     CONF_AUTOMATIC_ADD,
@@ -31,6 +32,7 @@ from .const import (
     DISCOVERY_BUFFER_SIZE,
     KEEPALIVE_INTERVAL,
     MAX_RECONNECT_INTERVAL,
+    SEND_INTERVAL,
     SIGNAL_CONNECTION,
     SIGNAL_DEVICE_UPDATE,
     SIGNAL_GROUP_UPDATE,
@@ -86,6 +88,8 @@ class RFLinkGateway:
         self._platforms: dict[str, list[_PlatformRegistration]] = {}
         self._pending_subentries: dict[str, ConfigSubentry] = {}
         self._send_lock = asyncio.Lock()
+        self._ack_future: asyncio.Future[str] | None = None
+        self._repeat_tasks: dict[str, tuple[str, asyncio.Task[None]]] = {}
         self.known_subentries: dict[str, dict[str, Any]] = {
             subentry_id: dict(subentry.data)
             for subentry_id, subentry in entry.subentries.items()
@@ -103,14 +107,15 @@ class RFLinkGateway:
     @property
     def signal_repetitions(self) -> int:
         """Return how many times each outgoing command is repeated."""
-        return self.entry.options.get(
-            CONF_SIGNAL_REPETITIONS, DEFAULT_SIGNAL_REPETITIONS
+        # NumberSelector stores floats (e.g. 2.0); range() needs an int.
+        return int(
+            self.entry.options.get(CONF_SIGNAL_REPETITIONS, DEFAULT_SIGNAL_REPETITIONS)
         )
 
     @property
     def keepalive_interval(self) -> int:
         """Return the keep-alive ping interval in seconds."""
-        return self.entry.options.get(CONF_KEEPALIVE, KEEPALIVE_INTERVAL)
+        return int(self.entry.options.get(CONF_KEEPALIVE, KEEPALIVE_INTERVAL))
 
     @callback
     def async_configured_device_ids(self) -> set[str]:
@@ -278,17 +283,78 @@ class RFLinkGateway:
     async def async_send_raw(
         self, packet: str, *, repetitions: int | None = None
     ) -> None:
-        """Write a raw packet to the gateway."""
+        """Write a raw packet to the gateway.
+
+        The first transmission is awaited. Further repetitions are queued in
+        the background, behind any other commands already waiting, so that a
+        group of devices all get their first command before any repetition.
+        """
         if not self._writer or not self.is_connected:
             raise ConnectionError(f"RFLink gateway on {self.port} is disconnected")
 
         payload = packet if packet.endswith("\n") else f"{packet}\n"
         count = self.signal_repetitions if repetitions is None else repetitions
+
+        # A conflicting command for the same device (on -> off, up -> stop)
+        # makes its pending repetitions obsolete. A dim level followed by ON
+        # does not conflict, so the level keeps its repetitions.
+        key, command = _repeat_key(payload)
+        if (pending := self._repeat_tasks.get(key)) is not None and not (
+            _is_on_command(pending[0]) and _is_on_command(command)
+        ):
+            del self._repeat_tasks[key]
+            pending[1].cancel()
+
+        await self._async_send_once(payload)
+
+        if count > 1:
+            task = self.entry.async_create_background_task(
+                self.hass,
+                self._async_send_repetitions(key, payload, count - 1),
+                f"{self.port} repeat {payload.strip()}",
+            )
+            self._repeat_tasks[key] = (command, task)
+
+    async def _async_send_repetitions(
+        self, key: str, payload: str, count: int
+    ) -> None:
+        """Send the remaining repetitions of a packet."""
+        try:
+            for _ in range(count):
+                await self._async_send_once(payload)
+        except ConnectionError as err:
+            _LOGGER.debug("Dropping repetitions of %s: %s", payload.strip(), err)
+        finally:
+            pending = self._repeat_tasks.get(key)
+            if pending is not None and pending[1] is asyncio.current_task():
+                del self._repeat_tasks[key]
+
+    async def _async_send_once(self, payload: str) -> None:
+        """Write one packet and wait for the gateway to acknowledge it."""
         async with self._send_lock:
-            for _ in range(max(1, count)):
-                _LOGGER.debug("Sending RFLink packet: %s", payload.strip())
+            if not self._writer or not self.is_connected:
+                raise ConnectionError(
+                    f"RFLink gateway on {self.port} is disconnected"
+                )
+            _LOGGER.debug("Sending RFLink packet: %s", payload.strip())
+            self._ack_future = self.hass.loop.create_future()
+            try:
                 self._writer.write(payload.encode("utf-8"))
                 await self._writer.drain()
+                # Wait until RFLink has processed (and transmitted) the
+                # packet before writing the next one, so its small serial
+                # receive buffer does not overflow.
+                async with asyncio.timeout(ACK_TIMEOUT):
+                    reply = await self._ack_future
+                if "CMD UNKNOWN" in reply:
+                    _LOGGER.warning("RFLink did not understand %s", payload.strip())
+            except TimeoutError:
+                _LOGGER.warning(
+                    "No acknowledgement from RFLink for %s", payload.strip()
+                )
+            finally:
+                self._ack_future = None
+            await asyncio.sleep(SEND_INTERVAL)
 
     async def async_send_command(
         self, protocol: str, device_id: str, switch: str, command: str
@@ -304,6 +370,13 @@ class RFLinkGateway:
     def async_handle_line(self, line: str) -> None:
         """Handle a single raw line coming from the gateway."""
         self.packets_received += 1
+        if (
+            self._ack_future is not None
+            and not self._ack_future.done()
+            and _is_ack(line)
+        ):
+            self._ack_future.set_result(line)
+            return
         if (packet := parse_packet(line)) is None:
             return
 
@@ -379,6 +452,29 @@ class RFLinkGateway:
     def async_clear_discovered(self) -> None:
         """Forget every buffered discovery."""
         self.seen.clear()
+
+
+def _repeat_key(payload: str) -> tuple[str, str]:
+    """Split a packet into its target device and its command."""
+    device, _, command = payload.strip().rstrip(";").rpartition(";")
+    return device, command.upper()
+
+
+def _is_on_command(command: str) -> bool:
+    """Return whether a command switches on (ON, ALLON or a dim level > 0)."""
+    if command.isdigit():
+        return int(command) > 0
+    return command in ("ON", "ALLON")
+
+
+def _is_ack(line: str) -> bool:
+    """Return whether a line is the gateway's reply to a sent command."""
+    parts = line.split(";")
+    return (
+        len(parts) >= 3
+        and parts[0] == "20"
+        and parts[2] in ("OK", "CMD UNKNOWN", "PONG")
+    )
 
 
 @callback

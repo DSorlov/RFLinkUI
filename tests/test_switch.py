@@ -85,5 +85,7 @@ async def test_signal_repetitions(hass: HomeAssistant, mock_serial) -> None:
     await hass.services.async_call(
         "switch", "turn_off", {ATTR_ENTITY_ID: ENTITY_ID}, blocking=True
     )
+    # Repetitions after the first transmission are sent in the background.
+    await hass.async_block_till_done(wait_background_tasks=True)
 
     assert mock_serial["writer"].lines.count("10;NewKaku;008cbc9b;1;OFF;") == 3
